@@ -107,6 +107,14 @@
   font-size: 12px;
 }
 
+/* 登录页：居中卡片 */
+.wf-login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 70vh;
+}
+
 /* 弹框 */
 .wf-dialog {
   width: 340px;

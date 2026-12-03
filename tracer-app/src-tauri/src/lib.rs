@@ -1,13 +1,17 @@
 use tokio::sync::{Mutex, RwLock};
 use anyhow::Result;
 use iroh_blobs::ticket::BlobTicket;
-use std::{path::Path, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc};
 use tracing_subscriber::EnvFilter;
 use crate::service::RecordService;
-use common::{Role, get_data_path, note_obj::ZNote, payload::Payload, simpledb};
-use tauri::Emitter;
+// common 的 cwd 解析在移动端不可用，按平台门控导入（见 client_data_dir）
+#[cfg(not(mobile))]
+use common::{Role, get_data_path};
+use common::{note_obj::ZNote, payload::Payload, simpledb::{self, UserTicket}};
+use tauri::{Emitter, Manager};
 use tracing::info;
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+mod file_share;
 mod service;
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -22,23 +26,33 @@ struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
-    let db = simpledb::init_db(get_data_path(Role::Client).join("tracer.db"))
-        .expect("failed to init client note db");
     tauri::Builder::default()
-        .manage(AppState {
-            service: Mutex::new(None),
-            name: RwLock::new(None),
-            db: Arc::new(Mutex::new(db)),
+        // db 目录按平台切换（移动端要拿 app 默认目录），只能在 setup 里拿到 AppHandle，
+        // 故 db 初始化与 State 注册一并挪进来
+        .setup(|app| {
+            let db = simpledb::init_db(client_data_dir(app.handle()).join("tracer.db"))
+                .expect("failed to init client note db");
+            app.manage(AppState {
+                service: Mutex::new(None),
+                name: RwLock::new(None),
+                db: Arc::new(Mutex::new(db)),
+            });
+            Ok(())
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             greet,
             init_server,
-            get_env_config,
+            get_user_ticket,
+            save_user_ticket,
+            logout,
             query_records,
             set_name,
             download,
+            is_mobile,
+            open_file,
+            share_file,
             list_notes,
             add_note,
             update_note,
@@ -47,6 +61,24 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+/// 客户端数据目录（按平台切换）：
+/// - PC 桌面：走 common 默认解析（环境变量 → cwd/tracer_client_data）；
+/// - 移动端（Android/iOS）：走 Tauri 的 app 默认数据目录（应用私有目录），
+///   Android 上 cwd 是只读的 `/`，common 的 cwd 兜底会直接崩（docs/mobile-porting.md §5.1）
+#[cfg(not(mobile))]
+fn client_data_dir(_app: &tauri::AppHandle) -> PathBuf {
+    get_data_path(Role::Client)
+}
+
+/// 移动端客户端数据目录：Tauri 的 app 默认数据目录（应用私有目录），说明见上方
+#[cfg(mobile)]
+fn client_data_dir(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .expect("failed to resolve app data dir")
+}
+
 fn init_tracing() {
     tracing_subscriber::fmt()
         // 用 RUST_LOG 环境变量控制级别，默认 info
@@ -63,10 +95,14 @@ async fn init_server(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    // 重新登录/重建连接前先拆掉旧服务（幂等），保证旧的 init_server 被关闭
+    if let Some(old) = state.service.lock().await.take() {
+        old.shutdown().await;
+    }
     // ① 解构出 service 和 receiver（错误转成 String，否则编译不过：
     //    iroh 的错误类型没实现 serde::Serialize，不能直接 ?）
     // blobs 存储目录放在应用数据目录下，注意要在 app 被 move 进 spawn 之前取
-    let data_path = get_data_path(Role::Client);
+    let data_path = client_data_dir(&app);
     info!(data_path = ?data_path, "using client data path");
     let (service, mut rx) = RecordService::new(server_id, data_path)
         .await
@@ -86,26 +122,34 @@ async fn init_server(
     Ok(())
 }
 
-/// 环境变量配置：TRACER_SERVER_ID（服务端公钥）/ TRACER_NAME（客户端名称）。
-/// 前端两者都拿到时自动连接并注册，无需手动输入；缺哪个补哪个
-#[derive(serde::Serialize)]
-struct EnvConfig {
-    server_id: Option<String>,
-    name: Option<String>,
+/// 查询已保存的登录凭证（user_ticket 单行表）：启动与退出登录后由前端填充登录页
+#[tauri::command]
+async fn get_user_ticket(state: tauri::State<'_, AppState>) -> Result<Option<UserTicket>, String> {
+    let db = state.db.lock().await;
+    simpledb::get_user_ticket(&db).map_err(|e| e.to_string())
 }
 
+/// 保存登录凭证（账号 + ticket）到 SQLite 单行表：首次输入或换号登录时整体替换
 #[tauri::command]
-fn get_env_config() -> EnvConfig {
-    fn var(key: &str) -> Option<String> {
-        std::env::var(key)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+async fn save_user_ticket(
+    name: String,
+    ticket: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let db = state.db.lock().await;
+    simpledb::insert_user_ticket(&db, &name, &ticket).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 退出登录：关闭 init_server 建立的连接服务并清空本地名称；
+/// 重新登录由 init_server 重建服务，凭证保留在 SQLite 供登录页填充
+#[tauri::command]
+async fn logout(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if let Some(service) = state.service.lock().await.take() {
+        service.shutdown().await;
     }
-    EnvConfig {
-        server_id: var("TRACER_SERVER_ID"),
-        name: var("TRACER_NAME"),
-    }
+    let _ = state.name.write().await.take();
+    Ok(())
 }
 
 /// 查询当前连接已接收并解析的所有消息记录
@@ -136,26 +180,92 @@ async fn set_name(name: String, state: tauri::State<'_, AppState>) -> Result<(),
 ///
 /// `Payload::FileNotice` 是枚举的一个变体（值级别的路径），并不是一个类型，
 /// 所以不能直接写在参数位置做类型标注。这里改成接收下载真正需要的字段：
-/// `ticker` 是 FileNotice 里携带的 BlobTicket 编码字符串，解析后交给下载器，
-/// 导出到 `out_file_name` 指定的本地路径。
-/// `out_file_name` 为前端通过保存对话框选出的完整路径（含文件名）。
+/// `ticker` 是 FileNotice 里携带的 BlobTicket 编码字符串，解析后交给下载器。
+/// `out_file_name` 为桌面端通过保存对话框选出的完整路径（含文件名）；
+/// 移动端传 None，由后端导出到 `<数据目录>/downloads/<file_name>`（冲突加序号），
+/// 见 docs/mobile-porting.md 方案 A。
 /// `task_id` 是前端为本次下载生成的唯一任务 id，后端用它推送进度并拒绝重复提交。
+/// 返回最终落盘路径（移动端可能是加序号后的路径），供前端「打开 / 分享」。
 #[tauri::command]
 async fn download(
     task_id: String,
     ticker: String,
-    out_file_name: String,
+    file_name: String,
+    out_file_name: Option<String>,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let guard = state.service.lock().await;
     let service = guard.as_ref().ok_or("service not initialized, call init_server first")?;
     let ticket = ticker.parse::<BlobTicket>().map_err(|e| e.to_string())?;
+    // 桌面端传保存对话框选出的完整路径；移动端传 None 走默认目录
+    let out_path = match out_file_name.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => resolve_default_out_path(&client_data_dir(&app).join("downloads"), &file_name)?,
+    };
     service
-        .download(task_id, ticket, Path::new(&out_file_name))
+        .download(task_id, ticket, &out_path)
         .await
         // 完整错误链透传给调用方，避免 iroh-blobs 吞掉底层 os error 详情
         .map_err(|e| format!("{e:#}"))?;
-    Ok(())
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
+/// 移动端缺省导出路径解析：`<downloads>/<文件名>`；
+/// 只取文件名并替换文件系统非法字符，冲突时按 `name (1).ext` 加序号
+fn resolve_default_out_path(dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create downloads dir: {e}"))?;
+    // 只取文件名部分，剥掉可能携带的路径成分
+    let base = Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut safe: String = base
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    safe = safe.trim().trim_matches('.').to_string();
+    if safe.is_empty() {
+        safe = "download".to_string();
+    }
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    // 冲突加序号：name.ext → name (1).ext
+    let stem = Path::new(&safe)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let ext = Path::new(&safe)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..u32::MAX {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("too many duplicate file names in downloads dir".to_string())
+}
+
+/// 是否移动端（Android/iOS 构建）：前端据此跳过保存对话框等桌面交互
+#[tauri::command]
+fn is_mobile() -> bool {
+    cfg!(mobile)
+}
+
+/// 用系统默认程序打开已下载文件（移动端经 FileProvider 换 URI 发 Intent）
+#[tauri::command]
+async fn open_file(path: String) -> Result<(), String> {
+    file_share::open_with_system(&path).await
+}
+
+/// 把已下载文件交给系统分享（Android Sharesheet；桌面退化为「在文件夹中显示」）
+#[tauri::command]
+async fn share_file(path: String) -> Result<(), String> {
+    file_share::share_with_system(&path).await
 }
 
 /// 笔记 owner：取本地 name，未设置报错

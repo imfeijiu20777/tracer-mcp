@@ -26,6 +26,9 @@ export interface DownloadTask {
   downloaded: number;
   status: DownloadStatus;
   error?: string;
+  // 后端解析出的最终落盘路径（移动端为 app 数据目录 downloads/ 下的默认路径），
+  // 供完成卡片的「打开 / 分享」入口使用
+  outPath?: string;
 }
 
 // ---- 后端下载事件载荷 ----
@@ -62,8 +65,8 @@ export interface NoteNoticePayload {
   title: string;
 }
 
-// ---- 环境变量配置（TRACER_SERVER_ID / TRACER_NAME）----
-export interface EnvConfig {
-  server_id: string | null;
-  name: string | null;
+// ---- 登录凭证（SQLite user_ticket 单行表，替代环境变量）----
+export interface UserTicket {
+  name: string;
+  ticket: string;
 }

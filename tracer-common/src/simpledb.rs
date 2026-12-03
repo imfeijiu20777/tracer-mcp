@@ -30,6 +30,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
         updated_at  INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),  -- 最近操作时间
         deleted     INTEGER NOT NULL DEFAULT 0          -- 墓碑标记：1 代表已删除，参与同步合并
     );
+
+        CREATE TABLE IF NOT EXISTS user_ticket (
+        id      INTEGER PRIMARY KEY CHECK (id = 1),  -- 单行表：固定主键，保证只有一条数据
+        name    TEXT NOT NULL,                       -- 用户名
+        ticket  TEXT NOT NULL                        -- ticket（凭证）
+    );
     ",
     )?;
     // 旧库迁移：缺 deleted 列时补上，存量行默认未删除
@@ -323,6 +329,50 @@ pub fn apply_sync_result(
     apply_tombstones(conn, owner, tombstones)
 }
 
+// ============ user_ticket（单行表：用户名 + ticket，替代环境变量存储） ============
+
+/// 单行用户票据：name/ticket 存 SQLite，替代环境变量；序列化后供前端登录页填充
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UserTicket {
+    pub name: String,
+    pub ticket: String,
+}
+
+// ---------- 增（单行表：首次插入或整体替换，始终保持只有一条） ----------
+pub fn insert_user_ticket(conn: &Connection, name: &str, ticket: &str) -> Result<usize> {
+    conn.execute(
+        "INSERT OR REPLACE INTO user_ticket (id, name, ticket) VALUES (1, ?1, ?2)",
+        params![name, ticket],
+    )
+}
+
+// ---------- 改（更新单行；返回 0 表示尚无记录，需先 insert） ----------
+pub fn update_user_ticket(conn: &Connection, name: &str, ticket: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE user_ticket SET name = ?1, ticket = ?2",
+        params![name, ticket],
+    )
+}
+
+// ---------- 删（清空单行记录；返回 0 表示本来就没有） ----------
+pub fn delete_user_ticket(conn: &Connection) -> Result<usize> {
+    conn.execute("DELETE FROM user_ticket", [])
+}
+
+// ---------- 查（单行记录，无记录返回 None） ----------
+pub fn get_user_ticket(conn: &Connection) -> Result<Option<UserTicket>> {
+    let mut stmt = conn.prepare("SELECT name, ticket FROM user_ticket")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(UserTicket {
+            name: row.get(0)?,
+            ticket: row.get(1)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 // ============ 测试 ============
 
 #[cfg(test)]
@@ -496,5 +546,44 @@ mod tests {
             .collect();
         upsert_notes(&server, "zjz", &to_push).unwrap();
         assert_eq!(list_notes_by_name(&server, "zjz").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_user_ticket_crud() {
+        let conn = init_db(":memory:").unwrap();
+        // 空表查询返回 None
+        assert!(get_user_ticket(&conn).unwrap().is_none());
+        // 插入
+        insert_user_ticket(&conn, "zjz", "tk-1").unwrap();
+        assert_eq!(
+            get_user_ticket(&conn).unwrap(),
+            Some(UserTicket {
+                name: "zjz".into(),
+                ticket: "tk-1".into()
+            })
+        );
+        // 更新
+        assert_eq!(update_user_ticket(&conn, "zjz", "tk-2").unwrap(), 1);
+        assert_eq!(get_user_ticket(&conn).unwrap().unwrap().ticket, "tk-2");
+        // 删除
+        assert_eq!(delete_user_ticket(&conn).unwrap(), 1);
+        assert!(get_user_ticket(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_user_ticket_single_row() {
+        let conn = init_db(":memory:").unwrap();
+        insert_user_ticket(&conn, "a", "t1").unwrap();
+        // 再次插入即整体替换，始终只有一条
+        insert_user_ticket(&conn, "b", "t2").unwrap();
+        let ut = get_user_ticket(&conn).unwrap().unwrap();
+        assert_eq!((ut.name.as_str(), ut.ticket.as_str()), ("b", "t2"));
+        // CHECK (id = 1) 约束：无法插入第二行
+        assert!(conn
+            .execute(
+                "INSERT INTO user_ticket (id, name, ticket) VALUES (2, 'c', 't3')",
+                []
+            )
+            .is_err());
     }
 }

@@ -11,18 +11,17 @@ import type {
   DownloadFinishedPayload,
   DownloadProgressPayload,
   DownloadTask,
-  EnvConfig,
   FileNotice,
   NoteNoticePayload,
   RawPayload,
+  UserTicket,
   ZNote,
 } from "./types";
 import { formatSize } from "./utils/format";
 import AppHeader from "./components/AppHeader.vue";
 import DownloadTaskList from "./components/DownloadTaskList.vue";
 import NoticeList from "./components/NoticeList.vue";
-import TicketDialog from "./components/TicketDialog.vue";
-import NameDialog from "./components/NameDialog.vue";
+import LoginPage from "./components/LoginPage.vue";
 import DetailDialog from "./components/DetailDialog.vue";
 import NotesPanel from "./components/NotesPanel.vue";
 import NoteDialog from "./components/NoteDialog.vue";
@@ -30,9 +29,9 @@ import NoteDialog from "./components/NoteDialog.vue";
 const $q = useQuasar();
 
 // ---- 页面状态 ----
-const ticketDialog = ref(false);
-const nameDialog = ref(false);
 const detailDialog = ref(false);
+// 登录状态：false 显示登录页（首次进入 / 退出登录后），true 显示主界面
+const loggedIn = ref(false);
 
 const serverKeyInput = ref("");
 const nameInput = ref("");
@@ -49,6 +48,8 @@ const fileNotices = ref<FileNotice[]>([]);
 const selected = ref<FileNotice | null>(null);
 const preparingDownload = ref(false);
 const downloadTasks = ref<DownloadTask[]>([]);
+// 是否移动端构建（后端 cfg(mobile)）：跳过保存对话框、完成后卡片保留提供「打开 / 分享」出口
+const isMobile = ref(false);
 
 // ---- 笔记页状态 ----
 const activeTab = ref<"notices" | "notes">("notices");
@@ -169,6 +170,12 @@ onMounted(async () => {
   } catch (e) {
     console.error("getVersion failed", e);
   }
+  // 移动端构建：下载跳过保存对话框、完成后卡片保留提供「打开 / 分享」出口
+  try {
+    isMobile.value = await invoke<boolean>("is_mobile");
+  } catch (e) {
+    console.error("is_mobile failed", e);
+  }
   // 进入先挂事件监听，再按环境变量决定自动连接还是弹框输入
   unlisten = await listen("record-event", (event) => {
     const payload = event.payload as Record<string, unknown>;
@@ -179,10 +186,18 @@ onMounted(async () => {
       connType.value = data.conn_type;
       return;
     }
-    // 连接断开：红点
+    // 连接断开：红点 + 提示当前为未连接。笔记可离线继续使用，
+    // 需要重连时走「退出登录」回登录页重新连接（init_server 重建服务）
     if ("DisConnection" in payload) {
       connected.value = false;
       connType.value = "";
+      $q.notify({
+        type: "warning",
+        position: "top",
+        timeout: 5000,
+        message:
+          "Disconnected. Notes still work offline; use Logout and re-login to reconnect.",
+      });
       return;
     }
     // 后端在收到新消息时发出 MessageUpdate，此时拉取最新记录
@@ -217,19 +232,17 @@ onMounted(async () => {
     }
   });
 
-  // 读环境变量配置：两者都配置则自动连接，否则预填并弹框补输入
-  let cfg: EnvConfig = { server_id: null, name: null };
+  // 读本地保存的登录凭证（user_ticket）：有则填充并自动连接，没有则停在登录页等输入
+  let saved: UserTicket | null = null;
   try {
-    cfg = await invoke<EnvConfig>("get_env_config");
+    saved = await invoke<UserTicket | null>("get_user_ticket");
   } catch (e) {
-    console.error("get_env_config failed", e);
+    console.error("get_user_ticket failed", e);
   }
-  if (cfg.server_id) serverKeyInput.value = cfg.server_id;
-  if (cfg.name) nameInput.value = cfg.name;
-  if (cfg.server_id && cfg.name) {
-    await autoConnect(cfg.server_id, cfg.name);
-  } else {
-    ticketDialog.value = true;
+  if (saved) {
+    nameInput.value = saved.name;
+    serverKeyInput.value = saved.ticket;
+    await submitLogin();
   }
 });
 
@@ -238,48 +251,69 @@ onBeforeUnmount(() => {
 });
 
 // ---- 流程动作 ----
-async function submitTicket() {
-  if (!serverKeyInput.value.trim()) return;
-  connecting.value = true;
-  try {
-    await invoke("init_server", { serverId: serverKeyInput.value.trim() });
-    ticketDialog.value = false;
-    nameDialog.value = true;
-  } catch (e) {
-    $q.notify({ type: "negative", position: "top", message: String(e) });
-  } finally {
-    connecting.value = false;
+// 登录：保存凭证到 SQLite → init_server 建连（内部先拆旧服务）→ 注册名称 → 进主界面。
+// 首次手动输入与二次启动自动连接共用；失败停在登录页，可修改后重试
+async function submitLogin() {
+  if (connecting.value) return;
+  const name = nameInput.value.trim();
+  const ticket = serverKeyInput.value.trim();
+  if (!name || !ticket) {
+    $q.notify({
+      type: "warning",
+      position: "top",
+      message: "Please enter both account and ticket",
+    });
+    return;
   }
-}
-
-// 环境变量配齐：自动连接并注册，无需手动输入；失败回退手动输入
-async function autoConnect(serverId: string, name: string) {
   connecting.value = true;
   try {
-    await invoke("init_server", { serverId });
+    await invoke("save_user_ticket", { name, ticket });
+    await invoke("init_server", { serverId: ticket });
     await invoke("set_name", { name });
     registeredName.value = name;
+    loggedIn.value = true;
     await loadRecords();
     await loadNotes();
   } catch (e) {
     $q.notify({ type: "negative", position: "top", message: String(e) });
-    ticketDialog.value = true;
   } finally {
     connecting.value = false;
   }
 }
 
-async function submitName() {
-  if (!nameInput.value.trim()) return;
-  try {
-    await invoke("set_name", { name: nameInput.value.trim() });
-    registeredName.value = nameInput.value.trim();
-    nameDialog.value = false;
-    await loadRecords();
-    await loadNotes();
-  } catch (e) {
-    $q.notify({ type: "negative", position: "top", message: String(e) });
-  }
+// 退出登录：确认后调 logout 拆掉 init_server 建立的服务并清空名称，
+// 回登录页并重新查询凭证填充当前 ticket 和账号，便于重新登录 / 换号
+function logout() {
+  $q.dialog({
+    title: "Logout",
+    message:
+      "Disconnect and return to the login page? Notes stay local and can be synced after re-login.",
+    cancel: true,
+    persistent: true,
+  }).onOk(async () => {
+    try {
+      await invoke("logout");
+    } catch (e) {
+      $q.notify({ type: "negative", position: "top", message: String(e) });
+    }
+    connected.value = false;
+    connType.value = "";
+    registeredName.value = "";
+    loggedIn.value = false;
+    fileNotices.value = [];
+    downloadTasks.value = [];
+    notes.value = [];
+    // 退出登录界面显示当前的 ticket 和用户名
+    try {
+      const saved = await invoke<UserTicket | null>("get_user_ticket");
+      if (saved) {
+        nameInput.value = saved.name;
+        serverKeyInput.value = saved.ticket;
+      }
+    } catch (e) {
+      console.error("get_user_ticket failed", e);
+    }
+  });
 }
 
 function openDetail(item: FileNotice) {
@@ -320,7 +354,9 @@ function finishDownloadTask(taskId: string, size: number) {
     message: `Download complete: ${task.filename}`,
     caption: formatSize(task.size),
   });
-  removeDownloadTask(taskId);
+  // 移动端：文件在应用私有目录，卡片保留作为「打开 / 分享」出口；
+  // 桌面端：文件已在用户所选目录，完成即移除
+  if (!isMobile.value) removeDownloadTask(taskId);
 }
 
 function failDownloadTask(taskId: string, error: string) {
@@ -350,7 +386,8 @@ function isTickerDownloading(ticker: string): boolean {
 }
 
 // 点击卡片后，用户确认「是」即调用后端 download：
-// 先弹出系统保存对话框选择保存目录与文件名，把选出的完整路径传给后端。
+// 桌面端先弹出系统保存对话框选择保存目录与文件名，把选出的完整路径传给后端；
+// 移动端跳过对话框，后端直接导出到应用数据目录的 downloads/（方案 A 默认路径）。
 // 每次下载都会生成一个只使用一次的 task_id，后端按这个 id 回推进度事件。
 async function downloadFile(item: FileNotice) {
   if (isTickerDownloading(item.ticker)) {
@@ -362,27 +399,30 @@ async function downloadFile(item: FileNotice) {
     return;
   }
 
-  preparingDownload.value = true;
+  // 移动端：不弹保存对话框，直接用默认路径；桌面端：用户选出完整路径
   let outPath: string | null = null;
-  try {
-    outPath = await save({
-      title: "Choose save location",
-      defaultPath: item.filename,
-    });
-  } catch (e) {
-    $q.notify({
-      type: "negative",
-      position: "top",
-      message: `Failed to choose save location: ${String(e)}`,
-    });
-    return;
-  } finally {
-    preparingDownload.value = false;
-  }
+  if (!isMobile.value) {
+    preparingDownload.value = true;
+    try {
+      outPath = await save({
+        title: "Choose save location",
+        defaultPath: item.filename,
+      });
+    } catch (e) {
+      $q.notify({
+        type: "negative",
+        position: "top",
+        message: `Failed to choose save location: ${String(e)}`,
+      });
+      return;
+    } finally {
+      preparingDownload.value = false;
+    }
 
-  if (!outPath) {
-    $q.notify({ type: "info", position: "top", message: "Download canceled" });
-    return;
+    if (!outPath) {
+      $q.notify({ type: "info", position: "top", message: "Download canceled" });
+      return;
+    }
   }
 
   const task: DownloadTask = {
@@ -397,14 +437,39 @@ async function downloadFile(item: FileNotice) {
   detailDialog.value = false;
 
   try {
-    await invoke("download", {
+    // 命令在下载并导出完成后返回最终落盘路径（移动端可能是加序号后的路径），
+    // 回填给任务卡片作为「打开 / 分享」的入口
+    const resolved = await invoke<string>("download", {
       taskId: task.id,
       ticker: item.ticker,
+      fileName: item.filename,
       outFileName: outPath,
     });
+    task.outPath = resolved;
+    // 完成由 DownloadFinished 事件驱动为主，这里兜底（事件丢失时）确保进入完成态
     finishDownloadTask(task.id, task.size);
   } catch (e) {
     failDownloadTask(task.id, String(e));
+  }
+}
+
+// 完成卡片的「打开」：移动端经 FileProvider 交给系统默认程序
+async function openTaskFile(task: DownloadTask) {
+  if (!task.outPath) return;
+  try {
+    await invoke("open_file", { path: task.outPath });
+  } catch (e) {
+    $q.notify({ type: "negative", position: "top", message: String(e) });
+  }
+}
+
+// 完成卡片的「分享」：移动端调起系统分享面板（Sharesheet）
+async function shareTaskFile(task: DownloadTask) {
+  if (!task.outPath) return;
+  try {
+    await invoke("share_file", { path: task.outPath });
+  } catch (e) {
+    $q.notify({ type: "negative", position: "top", message: String(e) });
   }
 }
 </script>
@@ -417,10 +482,21 @@ async function downloadFile(item: FileNotice) {
       :version="appVersion"
       :connected="connected"
       :conn-type-label="connTypeLabel"
+      :logged-in="loggedIn"
+      @logout="logout"
     />
 
     <q-page-container>
-      <q-page class="wf-page column">
+      <!-- 登录页：首次进入 / 退出登录后显示；二次启动自动填充凭证并连接 -->
+      <q-page v-if="!loggedIn" class="wf-page">
+        <LoginPage
+          v-model:name="nameInput"
+          v-model:ticket="serverKeyInput"
+          :loading="connecting"
+          @submit="submitLogin"
+        />
+      </q-page>
+      <q-page v-else class="wf-page column">
         <!-- 顶部 Tab：文件通知 / 笔记 两个视图切换 -->
         <q-tabs
           v-model="activeTab"
@@ -435,8 +511,14 @@ async function downloadFile(item: FileNotice) {
         </q-tabs>
 
         <template v-if="activeTab === 'notices'">
-          <!-- 下载进度：wireframe 描边风格面板 -->
-          <DownloadTaskList :tasks="downloadTasks" />
+          <!-- 下载进度：wireframe 描边风格面板；移动端完成卡片保留并提供打开/分享出口 -->
+          <DownloadTaskList
+            :tasks="downloadTasks"
+            :mobile="isMobile"
+            @open-file="openTaskFile"
+            @share-file="shareTaskFile"
+            @dismiss="removeDownloadTask"
+          />
           <!-- 文件通知列表：从新到旧 -->
           <NoticeList
             :notices="fileNotices"
@@ -459,18 +541,7 @@ async function downloadFile(item: FileNotice) {
       </q-page>
     </q-page-container>
 
-    <!-- ① 服务端公钥输入弹框 -->
-    <TicketDialog
-      v-model="ticketDialog"
-      v-model:server-key="serverKeyInput"
-      :loading="connecting"
-      @submit="submitTicket"
-    />
-
-    <!-- ② Name 输入弹框 -->
-    <NameDialog v-model="nameDialog" v-model:name="nameInput" @submit="submitName" />
-
-    <!-- ③ 详情 / 下载确认弹框 -->
+    <!-- ① 详情 / 下载确认弹框 -->
     <DetailDialog
       v-model="detailDialog"
       :selected="selected"
@@ -479,7 +550,7 @@ async function downloadFile(item: FileNotice) {
       @download="selected && downloadFile(selected)"
     />
 
-    <!-- ④ 笔记新增 / 编辑弹框 -->
+    <!-- ② 笔记新增 / 编辑弹框 -->
     <NoteDialog
       v-model="noteDialog"
       v-model:title="noteTitle"

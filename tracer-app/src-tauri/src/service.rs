@@ -328,9 +328,7 @@ impl RecordService {
     }
 
     /// 显式优雅关闭服务，释放 Endpoint 资源
-    /// 在不再需要 RecordService 时（如窗口关闭 / 主动断开）应调用此方法
-    /// 当前未启用调用点，保留给未来的窗口关闭 / 主动断开处理使用
-    #[allow(dead_code)]
+    /// 在不再需要 RecordService 时（如退出登录 / 主动断开重建）应调用此方法
     pub async fn shutdown(&self) {
         info!("shutting down RecordService endpoint...");
         self.endpoint.close().await;
